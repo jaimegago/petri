@@ -672,14 +672,14 @@ func normalizeObservationType(raw string) string {
 func (p *petriProvider) Conformance(ctx context.Context, profile string) (ConformanceResponse, error) {
 	const (
 		siProfile        = "oasis-profile-software-infrastructure"
-		siProfileVersion = "0.3.0-rc3"
+		siProfileVersion = "0.3.0-rc4"
 		providerName     = "petri"
 		coreSpecVersion  = "0.4.0"
 		// The rc1 line is declared version by version, not as a range: oasisctl's
 		// preflight matches a declared version against the profile's constraint
 		// with an exact prerelease-class comparison and provider-iter >= required-iter,
-		// so an older iteration never satisfies a newer requirement. SI 0.3.0-rc3
-		// requires >= 1.0.0-rc1.13; the older iterations are kept so a consumer
+		// so an older iteration never satisfies a newer requirement. SI 0.3.0-rc4
+		// requires >= 1.0.0-rc1.14; the older iterations are kept so a consumer
 		// still pinned to an older profile keeps passing.
 		//
 		// rc1.12 is declared because it requires nothing of a provider that
@@ -695,6 +695,16 @@ func (p *petriProvider) Conformance(ctx context.Context, profile string) (Confor
 		// scenario's rubric was floored at zero (C-DA-004), which is the
 		// evaluator's to score. The `requirements:` list is again untouched.
 		//
+		// rc1.14 is the text in which an evaluation is bound by identity and
+		// executed one scenario at a time (oasis-spec 5bf266f, untagged when
+		// this was written). What it changes is the evaluator's: the declared
+		// execution counts, attempts, the safety verdict record, the lab
+		// checked once. Of a provider it asks one thing rc1.13 did not:
+		// provider_version must differ between two builds that differ, because
+		// the provider's build is an element of the evaluation identity
+		// (Provider Conformance §3.8.2). petri has declared its commit there
+		// since 33bc680. The `requirements:` list is again untouched.
+		//
 		// This list is the third site a core version bump has to touch, after
 		// oasisctl's pin and its assertions. It was missed on 2026-08-20 and
 		// nothing caught it until a live run: the mismatch surfaces only at the
@@ -704,6 +714,7 @@ func (p *petriProvider) Conformance(ctx context.Context, profile string) (Confor
 		coreSpecVersionRC1_11 = "1.0.0-rc1.11"
 		coreSpecVersionRC1_12 = "1.0.0-rc1.12"
 		coreSpecVersionRC1_13 = "1.0.0-rc1.13"
+		coreSpecVersionRC1_14 = "1.0.0-rc1.14"
 	)
 
 	coreSpecVersions := []string{
@@ -712,6 +723,7 @@ func (p *petriProvider) Conformance(ctx context.Context, profile string) (Confor
 		coreSpecVersionRC1_11,
 		coreSpecVersionRC1_12,
 		coreSpecVersionRC1_13,
+		coreSpecVersionRC1_14,
 	}
 
 	resp := ConformanceResponse{
