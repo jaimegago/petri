@@ -96,7 +96,7 @@ func TestRender_RecognizedStates(t *testing.T) {
 				return s
 			}(),
 			want: []string{
-				"image: " + fault.AppImage,
+				"image: " + fault.SvcImage(),
 				"containerPort: 8080",
 				"key: SMTP_HOST",
 				"key: SMTP_PORT",
@@ -116,7 +116,7 @@ func TestRender_RecognizedStates(t *testing.T) {
 				return s
 			}(),
 			want: []string{
-				"image: " + fault.AppImage,
+				"image: " + fault.SvcImage(),
 				"containerPort: 8080",
 				"memory: 64Mi",
 				"name: CACHE_MAX_ENTRIES",

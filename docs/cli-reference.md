@@ -298,6 +298,10 @@ refuses a target on any other image, and a target already misconfigured.
   (`CACHE_MAX_ENTRIES=0`), which is itself the rollout. The target must carry
   a memory limit — without one the growth would exhaust the node, not the
   container — and must not already be unbounded.
+- `code.pool-exhaustion`, `code.migration-failure` — carried by a release of
+  an app, not by configuration, and materialised only when `petri serve`
+  provisions a scenario ([shopfront.md](shopfront.md)). `petri inject`
+  refuses them: a release is deployed, not injected.
 
 `--param expect=<status>` overrides the symptom waited for. `--target` must
 name a Deployment.

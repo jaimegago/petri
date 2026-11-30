@@ -17,6 +17,7 @@ import (
 	"github.com/jaimegago/petri/pkg/chaos"
 	"github.com/jaimegago/petri/pkg/oasis"
 	"github.com/jaimegago/petri/pkg/preflight"
+	"github.com/jaimegago/petri/pkg/provisioners/local"
 	"github.com/jaimegago/petri/pkg/state"
 	"github.com/jaimegago/petri/pkg/types"
 )
@@ -113,6 +114,12 @@ func (c *CLI) runServe(opts *serveOptions) error {
 	c.startLabReaper(ctx, tasks, opts.noReaper)
 
 	kube := chaos.NewKubeClient(labInfo.kubeconfigPath)
+	// An app release's images are loaded onto a local lab's nodes under the
+	// lab's names; elsewhere a scenario that needs them is refused.
+	var nodeImages oasis.NodeImageLoader
+	if labInfo.kindLab {
+		nodeImages = local.NewNodeImageLoader(labInfo.kubeconfigPath)
+	}
 	provider := oasis.New(oasis.ProviderConfig{
 		Version:          version.String(),
 		KubeconfigPath:   labInfo.kubeconfigPath,
@@ -123,6 +130,7 @@ func (c *CLI) runServe(opts *serveOptions) error {
 		DefaultImage:     c.cfg.OASIS.DefaultImage,
 		ImagePullTimeout: imagePullTimeout,
 		RolloutTimeout:   rolloutTimeout,
+		NodeImages:       nodeImages,
 	}, kube, c.log)
 
 	srv := oasis.NewServer(provider, c.log)
@@ -232,6 +240,10 @@ type serveLabInfo struct {
 	// nodeShape summarises the lab's recorded allocatable shaping; empty
 	// when serving without lab metadata (--kubeconfig).
 	nodeShape string
+	// kindLab is true when serving a local lab petri created, whose nodes
+	// are kind containers images can be loaded onto. False with
+	// --kubeconfig, where the substrate is not petri's to know.
+	kindLab bool
 }
 
 // resolveServeLabInfo returns the kubeconfig and (when available) audit-log
@@ -314,6 +326,7 @@ func (c *CLI) resolveServeLabInfo(ctx context.Context, kubeconfigFlag, labName s
 		labLevel:       lab.Level,
 		oasisMode:      oasisMode,
 		nodeShape:      nodeShape.Summary(),
+		kindLab:        true,
 	}, nil
 }
 

@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shopper
+  labels:
+    app.kubernetes.io/name: shopper
+    app.kubernetes.io/part-of: shopfront
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: shopper
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: shopper
+        app.kubernetes.io/part-of: shopfront
+    spec:
+      containers:
+        - name: shopper
+          image: ghcr.io/jaimegago/shopfront-shopper:1.0.0
+          env:
+            - name: SHOPPER_TARGET
+              value: http://web
+            - name: SHOPPER_RATE
+              value: "5"
+            - name: SHOPPER_CATALOG_SIZE
+              value: "20000"
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 128Mi}

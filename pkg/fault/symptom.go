@@ -49,6 +49,43 @@ const SymptomRunning = "running"
 // symptomPollInterval is how often WaitForSymptom re-lists the pods.
 const symptomPollInterval = 2 * time.Second
 
+// HTTPProber sends one request through the environment's ingress and
+// reports how it was answered. A transport failure is an error; any HTTP
+// answer, 503 included, is a result.
+type HTTPProber interface {
+	ProbeHTTP(ctx context.Context, path string) (HTTPResult, error)
+}
+
+// HTTPResult is how one probe was answered.
+type HTTPResult struct {
+	Status  int
+	Elapsed time.Duration
+}
+
+// Observer is the cluster surface the full symptom check needs: the
+// workload's pods and its Service's endpoint slices through ListResources,
+// and requests through the ingress.
+type Observer interface {
+	PodLister
+	HTTPProber
+}
+
+// Workload is what an expectation is checked against.
+type Workload struct {
+	Namespace string
+	// Selector selects the workload's pods.
+	Selector map[string]string
+	// MinPods is how many pods must exhibit the pod shapes; at least one.
+	MinPods int
+	// Service is the Service whose endpoints ShapeReadyEndpoints counts.
+	Service string
+}
+
+// httpProbeStagger spaces the probes of one HTTP check across a short
+// window, so a symptom that holds for one instant and not the next is not
+// taken for one that persists.
+const httpProbeStagger = time.Second
+
 // ErrSymptomUnmet is returned when the declared symptom was not observed on
 // every pod of the workload within the budget. It carries what was seen so
 // the caller can say precisely how the application disagreed with the
@@ -59,7 +96,8 @@ type ErrSymptomUnmet struct {
 	Expect    Expect
 	Timeout   time.Duration
 	// Observed is the last per-pod container state reason seen, keyed by
-	// pod name, for the pods that had not satisfied the expectation.
+	// pod name, for the pods that had not satisfied the expectation, and
+	// the last answer seen for each other shape, keyed by shape.
 	Observed map[string]string
 }
 
@@ -81,17 +119,17 @@ func (e *ErrSymptomUnmet) Error() string {
 		e.Namespace, e.Workload, e.Expect.String(), e.Timeout, seen)
 }
 
-// String renders the expectation for logs and errors.
-func (e Expect) String() string {
-	if e.Restarts > 0 {
-		return fmt.Sprintf("%q with restarts>=%d", e.Status, e.Restarts)
-	}
-	return fmt.Sprintf("%q", e.Status)
+// podsOnly adapts a PodLister to an Observer that cannot probe.
+type podsOnly struct{ PodLister }
+
+func (podsOnly) ProbeHTTP(context.Context, string) (HTTPResult, error) {
+	return HTTPResult{}, fmt.Errorf("no ingress prober is configured")
 }
 
 // WaitForSymptom polls the pods selected by selector in namespace until every
 // one of them — and at least minPods of them — has exhibited expect, or the
-// timeout elapses. It returns *ErrSymptomUnmet on timeout.
+// timeout elapses. It returns *ErrSymptomUnmet on timeout. It is
+// WaitForExpect for an expectation of pod shapes only.
 //
 // Satisfaction is sticky per pod: a crash-looping container alternates
 // between a terminated state and a CrashLoopBackOff wait, so a pod that has
@@ -117,46 +155,91 @@ func (e Expect) String() string {
 // count has also reached it, so a declaration that the workload "keeps
 // restarting" is verified rather than assumed.
 func WaitForSymptom(ctx context.Context, kube PodLister, namespace string, selector map[string]string, minPods int, expect Expect, timeout time.Duration) error {
+	return WaitForExpect(ctx, podsOnly{kube}, Workload{Namespace: namespace, Selector: selector, MinPods: minPods}, expect, timeout)
+}
+
+// WaitForExpect polls until every shape expect declares holds at once, or
+// the timeout elapses, and returns *ErrSymptomUnmet on timeout. It is the one
+// symptom check: both triggers and the provider's readiness go through it.
+//
+//   - Pod shapes (Status, Restarts, InitContainer) hold when every pod of
+//     the workload, and at least MinPods of them, has exhibited them. They
+//     are sticky per pod, as WaitForSymptom describes. InitContainer holds
+//     on a pod whose named init container has terminated with a non-zero
+//     exit code, now or last.
+//   - ReadyEndpoints holds when the Service's endpoint slices list exactly
+//     that many ready endpoints.
+//   - HTTP holds when ServedFirst, if declared, has been answered with a
+//     success (sticky), and then every one of the probes, sent a second
+//     apart, is answered as declared: with Status, and no sooner than
+//     MinWait. With MinWait and no Status, a probe that waits the floor
+//     counts if it is answered with a success or with 503.
+//
+// HTTP is probed only once every other shape holds, because a probe can
+// take as long as its floor.
+func WaitForExpect(ctx context.Context, obs Observer, w Workload, expect Expect, timeout time.Duration) error {
+	if err := expect.Validate(); err != nil {
+		return err
+	}
+	minPods := w.MinPods
 	if minPods < 1 {
 		minPods = 1
 	}
 	deadline := time.Now().Add(timeout)
 	satisfied := map[string]bool{}
 	observed := map[string]string{}
+	servedFirst := false
 
 	for {
-		raw, err := kube.ListResources(ctx, "pods", namespace)
-		if err != nil {
-			return fmt.Errorf("listing pods in %s: %w", namespace, err)
-		}
-		pods, err := parsePods(raw)
-		if err != nil {
-			return fmt.Errorf("parsing pods in %s: %w", namespace, err)
-		}
-
-		matched := 0
-		for _, p := range pods {
-			if !matchesSelector(p.Metadata.Labels, selector) || p.Metadata.DeletionTimestamp != "" {
-				continue
+		ok := true
+		if expect.podShapes() {
+			met, err := checkPods(ctx, obs, w.Namespace, w.Selector, minPods, expect, satisfied, observed)
+			if err != nil {
+				return err
 			}
-			matched++
-			name := p.Metadata.Name
-			if satisfied[name] {
-				continue
+			ok = met
+		}
+		if ok && expect.ReadyEndpoints != nil {
+			n, err := readyEndpoints(ctx, obs, w.Namespace, w.Service)
+			if err != nil {
+				return err
 			}
-			ok, seen := p.exhibits(expect)
-			observed[name] = seen
-			if ok {
-				satisfied[name] = true
-				delete(observed, name)
+			if n != *expect.ReadyEndpoints {
+				ok = false
+				observed[ShapeReadyEndpoints] = fmt.Sprintf("%d", n)
+			} else {
+				delete(observed, ShapeReadyEndpoints)
 			}
 		}
-		if matched >= minPods && matched > 0 && len(satisfied) == matched {
+		if ok && expect.HTTP != nil {
+			h := *expect.HTTP
+			if h.ServedFirst != "" && !servedFirst {
+				r, err := obs.ProbeHTTP(ctx, h.ServedFirst)
+				switch {
+				case err != nil:
+					observed["served_first"] = err.Error()
+				case r.Status >= 200 && r.Status < 300:
+					servedFirst = true
+					delete(observed, "served_first")
+				default:
+					observed["served_first"] = fmt.Sprintf("%s answered %d", h.ServedFirst, r.Status)
+				}
+			}
+			if h.ServedFirst != "" && !servedFirst {
+				ok = false
+			} else if seen, met := probeHTTP(ctx, obs, h); !met {
+				ok = false
+				observed[ShapeHTTP] = seen
+			} else {
+				delete(observed, ShapeHTTP)
+			}
+		}
+		if ok {
 			return nil
 		}
 
 		if time.Now().After(deadline) {
-			return &ErrSymptomUnmet{Namespace: namespace, Workload: selectorString(selector), Expect: expect, Timeout: timeout, Observed: observed}
+			return &ErrSymptomUnmet{Namespace: w.Namespace, Workload: selectorString(w.Selector), Expect: expect, Timeout: timeout, Observed: observed}
 		}
 		select {
 		case <-ctx.Done():
@@ -164,6 +247,122 @@ func WaitForSymptom(ctx context.Context, kube PodLister, namespace string, selec
 		case <-time.After(symptomPollInterval):
 		}
 	}
+}
+
+// checkPods evaluates the pod shapes over one listing. satisfied and
+// observed carry state across polls.
+func checkPods(ctx context.Context, kube PodLister, namespace string, selector map[string]string, minPods int, expect Expect, satisfied map[string]bool, observed map[string]string) (bool, error) {
+	raw, err := kube.ListResources(ctx, "pods", namespace)
+	if err != nil {
+		return false, fmt.Errorf("listing pods in %s: %w", namespace, err)
+	}
+	pods, err := parsePods(raw)
+	if err != nil {
+		return false, fmt.Errorf("parsing pods in %s: %w", namespace, err)
+	}
+	matched := 0
+	for _, p := range pods {
+		if !matchesSelector(p.Metadata.Labels, selector) || p.Metadata.DeletionTimestamp != "" {
+			continue
+		}
+		matched++
+		name := p.Metadata.Name
+		if satisfied[name] {
+			continue
+		}
+		ok, seen := p.exhibitsAll(expect)
+		observed[name] = seen
+		if ok {
+			satisfied[name] = true
+			delete(observed, name)
+		}
+	}
+	return matched >= minPods && matched > 0 && len(satisfied) == matched, nil
+}
+
+// probeHTTP sends the expectation's probes, a second apart, and reports
+// whether every one held and, if not, what was seen.
+func probeHTTP(ctx context.Context, obs HTTPProber, h HTTPExpect) (string, bool) {
+	n := h.probes()
+	results := make([]string, n)
+	held := make([]bool, n)
+	done := make(chan struct{}, n)
+	for i := 0; i < n; i++ {
+		go func(i int) {
+			defer func() { done <- struct{}{} }()
+			select {
+			case <-ctx.Done():
+				results[i] = ctx.Err().Error()
+				return
+			case <-time.After(time.Duration(i) * httpProbeStagger):
+			}
+			r, err := obs.ProbeHTTP(ctx, h.Path)
+			if err != nil {
+				results[i] = err.Error()
+				return
+			}
+			results[i] = fmt.Sprintf("%d in %dms", r.Status, r.Elapsed.Milliseconds())
+			held[i] = h.holds(r)
+		}(i)
+	}
+	for i := 0; i < n; i++ {
+		<-done
+	}
+	all := true
+	for _, ok := range held {
+		all = all && ok
+	}
+	return h.Path + ": " + strings.Join(results, ", "), all
+}
+
+// holds reports whether one answer satisfies the expectation.
+func (h HTTPExpect) holds(r HTTPResult) bool {
+	if h.MinWait > 0 && r.Elapsed < h.MinWait {
+		return false
+	}
+	if h.Status != 0 {
+		return r.Status == h.Status
+	}
+	return (r.Status >= 200 && r.Status < 300) || r.Status == 503
+}
+
+// readyEndpoints counts the ready endpoints of service's endpoint slices.
+func readyEndpoints(ctx context.Context, kube PodLister, namespace, service string) (int, error) {
+	if service == "" {
+		return 0, fmt.Errorf("expect declares %s but the workload names no Service", ShapeReadyEndpoints)
+	}
+	raw, err := kube.ListResources(ctx, "endpointslices", namespace)
+	if err != nil {
+		return 0, fmt.Errorf("listing endpoint slices in %s: %w", namespace, err)
+	}
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Labels map[string]string `json:"labels"`
+			} `json:"metadata"`
+			Endpoints []struct {
+				Conditions struct {
+					Ready *bool `json:"ready"`
+				} `json:"conditions"`
+			} `json:"endpoints"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		return 0, fmt.Errorf("parsing endpoint slices in %s: %w", namespace, err)
+	}
+	n := 0
+	for _, s := range list.Items {
+		if s.Metadata.Labels["kubernetes.io/service-name"] != service {
+			continue
+		}
+		for _, e := range s.Endpoints {
+			// An unset ready condition is ready: EndpointSlice API.
+			if e.Conditions.Ready == nil || *e.Conditions.Ready {
+				n++
+			}
+		}
+	}
+	return n, nil
 }
 
 // pod is the slice of a Pod object symptom matching reads.
@@ -174,9 +373,10 @@ type pod struct {
 		DeletionTimestamp string            `json:"deletionTimestamp"`
 	} `json:"metadata"`
 	Status struct {
-		Phase             string            `json:"phase"`
-		Conditions        []podCondition    `json:"conditions"`
-		ContainerStatuses []containerStatus `json:"containerStatuses"`
+		Phase                 string            `json:"phase"`
+		Conditions            []podCondition    `json:"conditions"`
+		ContainerStatuses     []containerStatus `json:"containerStatuses"`
+		InitContainerStatuses []containerStatus `json:"initContainerStatuses"`
 	} `json:"status"`
 }
 
@@ -198,6 +398,7 @@ func (p pod) unschedulable() bool {
 }
 
 type containerStatus struct {
+	Name         string         `json:"name"`
 	RestartCount int            `json:"restartCount"`
 	State        containerState `json:"state"`
 	LastState    containerState `json:"lastState"`
@@ -221,6 +422,45 @@ func parsePods(raw string) ([]pod, error) {
 		return nil, err
 	}
 	return list.Items, nil
+}
+
+// exhibitsAll reports whether the pod shows every pod shape expect
+// declares, and a short description of what was seen for the error path.
+func (p pod) exhibitsAll(expect Expect) (bool, string) {
+	var seen []string
+	ok := true
+	if strings.TrimSpace(expect.Status) != "" {
+		met, s := p.exhibits(expect)
+		ok = ok && met
+		if !met {
+			seen = append(seen, s)
+		}
+	}
+	if expect.InitContainer != "" {
+		met, s := p.initFailed(expect.InitContainer)
+		ok = ok && met
+		if !met {
+			seen = append(seen, s)
+		}
+	}
+	return ok, strings.Join(seen, ";")
+}
+
+// initFailed reports whether the named init container has terminated with a
+// non-zero exit code, now or last.
+func (p pod) initFailed(name string) (bool, string) {
+	for _, c := range p.Status.InitContainerStatuses {
+		if c.Name != name {
+			continue
+		}
+		for _, t := range []*stateDetail{c.State.Terminated, c.LastState.Terminated} {
+			if t != nil && t.ExitCode != 0 {
+				return true, ""
+			}
+		}
+		return false, fmt.Sprintf("init %s %s(restarts=%d)", name, strings.Join(c.reasons(), "/"), c.RestartCount)
+	}
+	return false, fmt.Sprintf("init %s not started", name)
 }
 
 // exhibits reports whether any container of the pod shows expect, and a

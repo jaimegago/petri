@@ -35,14 +35,29 @@ const ClassConfigMissingKey Class = "config.missing-key"
 // reached and the kernel OOM-kills it.
 const ClassConfigUnboundedCache Class = "config.unbounded-cache"
 
-// AppImage is the pinned application image. It is a release surface:
-// Catalog documents, per class, what this version of the image genuinely
-// does, and a declaration outside that coverage is refused rather than
-// provisioned against an application that would not fail.
-const AppImage = "ghcr.io/jaimegago/svc:0.2.0"
+// ClassCodePoolExhaustion is a release whose order path leaks a database
+// connection on one of its outcomes. Under steady traffic the pool fills with
+// connections idle in transaction, and every request then waits for a
+// connection until its deadline and fails.
+const ClassCodePoolExhaustion Class = "code.pool-exhaustion"
 
-// AppRepository is the image repository AppImage is pinned from. Inject uses
-// it to recognise a Deployment that runs the application, whatever version.
+// ClassCodeMigrationFailure is a release whose schema migration cannot apply
+// to the schema the previous migrations leave. The migration init container
+// exits non-zero, the backend never becomes ready, and the ingress answers
+// its routes with 503.
+const ClassCodeMigrationFailure Class = "code.migration-failure"
+
+// SvcVersion is the release of the svc application the configuration rows
+// run. The svc-image workflow reads this line to refuse a tag that disagrees
+// with it, and TestSvcVersionMatchesMakefile holds the Makefile to it.
+const SvcVersion = "0.2.0"
+
+// svcDigest is the digest of SvcVersion's image index.
+const svcDigest = "sha256:bf5785812698f7d08bfaf3f39e48830301fac088bc0f9086f996da7fad03dac6"
+
+// AppRepository is the image repository the svc application is published
+// from. Inject uses it to recognise a Deployment that runs svc, whatever
+// version.
 const AppRepository = "ghcr.io/jaimegago/svc"
 
 // SymptomCrashLoopBackOff is the symptom a startup failure produces.
@@ -79,6 +94,52 @@ type Definition struct {
 	// injection requires the target to already carry. Empty for classes
 	// that need none.
 	MemoryLimit string
+
+	// App and Version name the release that carries the class: the app the
+	// row runs and the version whose code or configuration fails.
+	App     App
+	Version string
+	// Healthy is the release of App that does not carry the class, and Fix
+	// the release that fixes it. Empty for a configuration class, whose
+	// healthy instance is the same release configured correctly.
+	Healthy string
+	Fix     string
+	// Traffic is the client workload the row runs for the whole run. Nil for
+	// a class whose symptom needs no traffic.
+	Traffic *Traffic
+	// Shapes are the expect shapes a declaration of this class must carry:
+	// the checks that observe its symptom. A declaration missing one is
+	// refused, because readiness would then not verify the class at all.
+	Shapes []string
+}
+
+// Release returns the release that carries the class.
+func (d Definition) Release() (Release, error) {
+	return LookupRelease(d.App, d.Version)
+}
+
+// HealthyRelease returns the release of the class's app without the class.
+// For a configuration class it is the carrying release itself.
+func (d Definition) HealthyRelease() (Release, error) {
+	if d.Healthy == "" {
+		return d.Release()
+	}
+	return LookupRelease(d.App, d.Healthy)
+}
+
+// FixRelease returns the release that fixes the class. A configuration
+// class has none: its fix is configuration.
+func (d Definition) FixRelease() (Release, error) {
+	if d.Fix == "" {
+		return Release{}, fmt.Errorf("fault %s is fixed by configuration, not by a release", d.Class)
+	}
+	return LookupRelease(d.App, d.Fix)
+}
+
+// Stack reports whether the class is carried by an app that petri renders as
+// a whole stack rather than as the declared Deployment alone.
+func (d Definition) Stack() bool {
+	return d.App != AppSvc
 }
 
 // catalog is the single source of truth. Order is documented order.
@@ -91,6 +152,9 @@ var catalog = []Definition{
 		Keys: map[string]string{
 			"SMTP_PORT": "required when SMTP_HOST is set",
 		},
+		App:     AppSvc,
+		Version: SvcVersion,
+		Shapes:  []string{ShapeStatus},
 	},
 	{
 		Class:   ClassConfigUnboundedCache,
@@ -102,6 +166,33 @@ var catalog = []Definition{
 		},
 		Value:       "0",
 		MemoryLimit: "64Mi",
+		App:         AppSvc,
+		Version:     SvcVersion,
+		Shapes:      []string{ShapeStatus},
+	},
+	{
+		Class:   ClassCodePoolExhaustion,
+		Summary: "a release leaks a database connection on one order outcome; under steady traffic the pool fills and every request waits out its deadline",
+		Symptom: SymptomSlowRequests,
+		App:     AppShopfront,
+		Version: "1.1.0",
+		Healthy: "1.0.0",
+		Fix:     "1.1.1",
+		// Measured on kind: at 20 requests per second the pool's 10
+		// connections are held within 20-30 s; at the client's default 5
+		// the onset is about four times slower.
+		Traffic: &Traffic{Rate: 20},
+		Shapes:  []string{ShapeHTTP},
+	},
+	{
+		Class:   ClassCodeMigrationFailure,
+		Summary: "a release's schema migration cannot apply to the schema before it; the migration init container fails and the backend never becomes ready",
+		Symptom: SymptomInitFailed,
+		App:     AppShopfront,
+		Version: "1.2.0",
+		Healthy: "1.0.0",
+		Fix:     "1.2.1",
+		Shapes:  []string{ShapeInitContainer, ShapeReadyEndpoints, ShapeHTTP},
 	},
 }
 
@@ -137,17 +228,6 @@ type Spec struct {
 	Key string
 }
 
-// Expect is a declared symptom: the status the workload must exhibit before
-// the environment is handed over, and optionally the restart count each pod
-// must have reached. Status is matched against the pod's container state
-// reasons (see WaitForSymptom).
-type Expect struct {
-	Status string
-	// Restarts is the minimum restart count every pod must reach. Zero
-	// asks for none beyond what Status implies.
-	Restarts int
-}
-
 // Parse resolves a class name and its parameters into a Spec, validating
 // against the catalog. It is the one construction path for both triggers,
 // so a scenario block and a --param list are held to the same rules.
@@ -173,16 +253,21 @@ func Parse(class string, params map[string]string) (Spec, error) {
 		spec.Key = params["key"]
 		if _, covered := def.Keys[spec.Key]; !covered {
 			return Spec{}, fmt.Errorf("fault %s: key %q is not one %s validates (%s); the application would start",
-				def.Class, spec.Key, AppImage, describeKeys(def.Keys))
+				def.Class, spec.Key, def.releaseName(), describeKeys(def.Keys))
 		}
 	case ClassConfigUnboundedCache:
 		spec.Key = params["env"]
 		if _, covered := def.Keys[spec.Key]; !covered {
 			return Spec{}, fmt.Errorf("fault %s: setting %q is not one %s reads as a cache bound (%s); the application would stay bounded",
-				def.Class, spec.Key, AppImage, describeKeys(def.Keys))
+				def.Class, spec.Key, def.releaseName(), describeKeys(def.Keys))
 		}
 	}
 	return spec, nil
+}
+
+// releaseName names the carrying release for error messages.
+func (d Definition) releaseName() string {
+	return string(d.App) + " " + d.Version
 }
 
 // Definition returns the catalog entry for the spec's class.

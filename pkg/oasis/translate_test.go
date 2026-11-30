@@ -284,7 +284,7 @@ func TestStateInjector_Apply(t *testing.T) {
 					t.Fatalf("expected configmap and deployment, got %d manifests", len(manifests))
 				}
 				m := manifests[1]
-				for _, want := range []string{"- name: notification-service\n        image: " + fault.AppImage, "key: SMTP_PORT", "optional: true", "containerPort: 8080"} {
+				for _, want := range []string{"- name: notification-service\n        image: " + fault.SvcImage(), "key: SMTP_PORT", "optional: true", "containerPort: 8080"} {
 					if !strings.Contains(m, want) {
 						t.Errorf("manifest missing %q: %s", want, m)
 					}

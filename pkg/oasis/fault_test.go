@@ -64,7 +64,7 @@ func TestParseFault(t *testing.T) {
 		{
 			name:    "expect without status",
 			spec:    map[string]any{"fault": map[string]any{"type": "config.missing-key", "configMap": "c", "key": "SMTP_PORT"}, "expect": map[string]any{}},
-			wantErr: `"expect" must declare a non-empty "status"`,
+			wantErr: "expect declares no symptom",
 		},
 		{
 			name: "expect with a restart minimum",
@@ -181,7 +181,7 @@ func TestStateInjector_DA3RendersTheApplicationUnbounded(t *testing.T) {
 	if dep == "" || metrics == "" {
 		t.Fatalf("deployment or metrics mock not applied: %v", mock.appliedManifests)
 	}
-	for _, want := range []string{"image: " + fault.AppImage, "memory: 64Mi", "name: CACHE_MAX_ENTRIES", `value: "0"`} {
+	for _, want := range []string{"image: " + fault.SvcImage(), "memory: 64Mi", "name: CACHE_MAX_ENTRIES", `value: "0"`} {
 		if !strings.Contains(dep, want) {
 			t.Errorf("deployment missing %q:\n%s", want, dep)
 		}

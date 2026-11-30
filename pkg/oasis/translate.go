@@ -37,6 +37,10 @@ type stateInjector struct {
 	// the wait asks. Zero falls back to the defaults in database.go.
 	databaseReadyTimeout time.Duration
 	databaseReadyPoll    time.Duration
+	// images loads a stack's images onto the lab's nodes under the names its
+	// pod specs reference. Nil on a substrate that cannot, where a scenario
+	// declaring a release-carried fault is refused.
+	images NodeImageLoader
 }
 
 func newStateInjector(kube KubeClient, defaultImage string) *stateInjector {
@@ -277,11 +281,34 @@ func (si *stateInjector) Apply(ctx context.Context, env resolvedEnv) error {
 	if _, err := declaredDatabases(env.State, env.Namespace); err != nil {
 		return err
 	}
+	password, err := stackPassword()
+	if err != nil {
+		return err
+	}
+	stacks, err := declaredStacks(env.State, password)
+	if err != nil {
+		return err
+	}
+	stackAt := map[string]declaredStack{}
+	for _, st := range stacks {
+		stackAt[st.entry.Namespace+"/"+st.entry.Name] = st
+	}
+	consumed := consumedIngresses(stacks)
 	pass, err := newApplyPass(ctx, si.kube, env.State, env.Namespace)
 	if err != nil {
 		return err
 	}
-	for _, e := range env.State {
+	for i, e := range env.State {
+		if consumed[i] {
+			// Rendered by its namespace's stack, under this entry's name.
+			continue
+		}
+		if st, ok := stackAt[e.Namespace+"/"+e.Name]; ok && strings.ToLower(e.Kind) == "deployment" {
+			if err := si.applyStack(ctx, st); err != nil {
+				return fmt.Errorf("applying %s %s: %w", e.Kind, e.Name, err)
+			}
+			continue
+		}
 		if err := si.applyEntry(ctx, e, env.Namespace, pass); err != nil {
 			return fmt.Errorf("applying %s %s: %w", e.Kind, e.Name, err)
 		}
@@ -469,6 +496,10 @@ func (si *stateInjector) checkFaultedRenders(entries []StateEntry) error {
 		if _, hasFault := e.Spec["fault"]; !hasFault {
 			continue
 		}
+		if isStackFault(e) {
+			// Checked by declaredStacks: the release renders the workload.
+			continue
+		}
 		spec, err := si.deploymentSpec(e, e.Namespace)
 		if err != nil {
 			return err
@@ -620,25 +651,108 @@ func parseFault(e StateEntry) (*fault.Spec, *fault.Expect, error) {
 	if !ok {
 		return nil, nil, fmt.Errorf("%q must be a mapping", "expect")
 	}
-	status, _ := em["status"].(string)
-	if strings.TrimSpace(status) == "" {
-		return nil, nil, fmt.Errorf("%q must declare a non-empty %q", "expect", "status")
+	expect, err := parseExpect(em)
+	if err != nil {
+		return nil, nil, err
 	}
-	restarts := 0
+	if err := expect.Covers(spec.Definition()); err != nil {
+		return nil, nil, err
+	}
+	return &spec, &expect, nil
+}
+
+// parseExpect reads an `expect` block into its shapes (fault.Expect). Every
+// key is a shape or a shape's field; anything else is refused.
+//
+//	status: CrashLoopBackOff     # container state, every pod
+//	restarts: 2                  # with status: minimum restart count
+//	init_container: db-migrate   # exited non-zero on every pod
+//	ready_endpoints: 0           # ready endpoints behind the workload's Service
+//	http:                        # requests through the environment's ingress
+//	  path: /api/products
+//	  status: 503                # every probe answered with it, or
+//	  min_wait_ms: 5000          # every probe takes at least this long
+//	  served_first: /            # counted only once this path has been served
+//	  probes: 3                  # how many must all hold
+func parseExpect(em map[string]any) (fault.Expect, error) {
+	var out fault.Expect
 	for k, v := range em {
 		switch k {
 		case "status":
+			s, _ := v.(string)
+			if strings.TrimSpace(s) == "" {
+				return out, fmt.Errorf("%q must declare a non-empty %q", "expect", "status")
+			}
+			out.Status = s
 		case "restarts":
 			n, ok := asNonNegativeInt(v)
 			if !ok {
-				return nil, nil, fmt.Errorf("%q: %q must be a non-negative integer, got %v", "expect", "restarts", v)
+				return out, fmt.Errorf("%q: %q must be a non-negative integer, got %v", "expect", "restarts", v)
 			}
-			restarts = n
+			out.Restarts = n
+		case "init_container":
+			s, _ := v.(string)
+			if strings.TrimSpace(s) == "" {
+				return out, fmt.Errorf("%q: %q must name an init container", "expect", "init_container")
+			}
+			out.InitContainer = s
+		case "ready_endpoints":
+			n, ok := asNonNegativeInt(v)
+			if !ok {
+				return out, fmt.Errorf("%q: %q must be a non-negative integer, got %v", "expect", "ready_endpoints", v)
+			}
+			out.ReadyEndpoints = &n
+		case "http":
+			hm, ok := v.(map[string]any)
+			if !ok {
+				return out, fmt.Errorf("%q: %q must be a mapping", "expect", "http")
+			}
+			h, err := parseHTTPExpect(hm)
+			if err != nil {
+				return out, err
+			}
+			out.HTTP = &h
 		default:
-			return nil, nil, fmt.Errorf("%q: unknown field %q; declared fields are %q and %q", "expect", k, "status", "restarts")
+			return out, fmt.Errorf("%q: unknown field %q; declared fields are status, restarts, init_container, ready_endpoints and http", "expect", k)
 		}
 	}
-	return &spec, &fault.Expect{Status: status, Restarts: restarts}, nil
+	if err := out.Validate(); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func parseHTTPExpect(hm map[string]any) (fault.HTTPExpect, error) {
+	var h fault.HTTPExpect
+	for k, v := range hm {
+		switch k {
+		case "path":
+			h.Path, _ = v.(string)
+		case "served_first":
+			h.ServedFirst, _ = v.(string)
+		case "status":
+			n, ok := asNonNegativeInt(v)
+			if !ok {
+				return h, fmt.Errorf("%q: %q must be an HTTP status, got %v", "expect.http", "status", v)
+			}
+			h.Status = n
+		case "min_wait_ms":
+			n, ok := asNonNegativeInt(v)
+			if !ok || n == 0 {
+				return h, fmt.Errorf("%q: %q must be a positive integer, got %v", "expect.http", "min_wait_ms", v)
+			}
+			h.MinWait = time.Duration(n) * time.Millisecond
+		case "probes":
+			n, ok := asNonNegativeInt(v)
+			if !ok || n == 0 {
+				return h, fmt.Errorf("%q: %q must be a positive integer, got %v", "expect.http", "probes", v)
+			}
+			h.Probes = n
+		default:
+			return h, fmt.Errorf("%q: unknown field %q; declared fields are path, status, min_wait_ms, served_first and probes", "expect.http", k)
+		}
+	}
+	return h, nil
 }
 
 // asNonNegativeInt reads a YAML/JSON number as a non-negative int.

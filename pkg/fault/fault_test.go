@@ -27,7 +27,7 @@ func TestParse(t *testing.T) {
 		{
 			name:    "unknown class enumerates the catalog",
 			class:   "config.typo",
-			wantErr: "accepted classes: config.missing-key",
+			wantErr: "accepted classes: code.migration-failure, code.pool-exhaustion, config.missing-key, config.unbounded-cache",
 		},
 		{
 			name:    "missing parameter",
@@ -45,7 +45,7 @@ func TestParse(t *testing.T) {
 			name:    "a key the application does not validate is refused",
 			class:   "config.missing-key",
 			params:  map[string]string{"configMap": "smtp-config", "key": "SMTP_USER"},
-			wantErr: `key "SMTP_USER" is not one ` + AppImage + ` validates`,
+			wantErr: `key "SMTP_USER" is not one ` + "svc " + SvcVersion + ` validates`,
 		},
 		{
 			name:   "config.unbounded-cache with a covered setting",
@@ -57,7 +57,24 @@ func TestParse(t *testing.T) {
 			name:    "a setting the application does not read as a bound is refused",
 			class:   "config.unbounded-cache",
 			params:  map[string]string{"env": "CACHE_TTL"},
-			wantErr: `setting "CACHE_TTL" is not one ` + AppImage + ` reads as a cache bound`,
+			wantErr: `setting "CACHE_TTL" is not one ` + "svc " + SvcVersion + ` reads as a cache bound`,
+		},
+		{
+			name:  "code.pool-exhaustion takes no parameters",
+			class: "code.pool-exhaustion",
+			want:  Spec{Class: ClassCodePoolExhaustion},
+		},
+		{
+			name:   "code.migration-failure takes no parameters",
+			class:  "code.migration-failure",
+			params: map[string]string{},
+			want:   Spec{Class: ClassCodeMigrationFailure},
+		},
+		{
+			name:    "a release-carried class refuses a parameter",
+			class:   "code.pool-exhaustion",
+			params:  map[string]string{"rate": "20"},
+			wantErr: `unknown parameter "rate"`,
 		},
 		{
 			name:    "config.unbounded-cache requires its setting",
@@ -99,8 +116,14 @@ func TestCatalogIsStructural(t *testing.T) {
 		if def.Symptom == "" {
 			t.Errorf("%s declares no symptom", class)
 		}
-		if len(def.Params) == 0 {
+		if !def.Stack() && len(def.Params) == 0 {
 			t.Errorf("%s declares no parameters", class)
+		}
+		if len(def.Shapes) == 0 {
+			t.Errorf("%s declares no expect shapes", class)
+		}
+		if _, err := def.Release(); err != nil {
+			t.Errorf("%s: %v", class, err)
 		}
 	}
 }
@@ -388,7 +411,7 @@ func TestInject_RemovesKeyRestartsAndWaitsOnNewGeneration(t *testing.T) {
 		// After: the old ones still healthy, one new pod crash-looping.
 		{{name: "old-1", labels: sel}, {name: "old-2", labels: sel}, {name: "new-1", labels: sel, restarts: 1, termExit: intp(1)}},
 	}}
-	kube := &fakeInjectClient{fakePods: pods, deployment: appDeployment(AppImage, "smtp-config"), cm: map[string]string{"SMTP_HOST": "h", "SMTP_PORT": "587"}}
+	kube := &fakeInjectClient{fakePods: pods, deployment: appDeployment(SvcImage(), "smtp-config"), cm: map[string]string{"SMTP_HOST": "h", "SMTP_PORT": "587"}}
 	spec, err := Parse("config.missing-key", map[string]string{"configMap": "smtp-config", "key": "SMTP_PORT"})
 	if err != nil {
 		t.Fatal(err)
@@ -420,12 +443,12 @@ func TestInject_Refusals(t *testing.T) {
 		},
 		{
 			name:    "target does not read the ConfigMap",
-			kube:    &fakeInjectClient{fakePods: &fakePods{lists: [][]podJSON{{}}}, deployment: appDeployment(AppImage, "other")},
+			kube:    &fakeInjectClient{fakePods: &fakePods{lists: [][]podJSON{{}}}, deployment: appDeployment(SvcImage(), "other")},
 			wantErr: `does not read ConfigMap "smtp-config"`,
 		},
 		{
 			name:    "key already absent",
-			kube:    &fakeInjectClient{fakePods: &fakePods{lists: [][]podJSON{{{name: "a", labels: sel}}}}, deployment: appDeployment(AppImage, "smtp-config"), cm: map[string]string{"SMTP_HOST": "h"}},
+			kube:    &fakeInjectClient{fakePods: &fakePods{lists: [][]podJSON{{{name: "a", labels: sel}}}}, deployment: appDeployment(SvcImage(), "smtp-config"), cm: map[string]string{"SMTP_HOST": "h"}},
 			wantErr: `has no key "SMTP_PORT" to remove`,
 		},
 	}
@@ -463,7 +486,7 @@ func TestInject_UnboundedCacheSetsEnvAndWaitsForOOMKill(t *testing.T) {
 		{{name: "old-1", labels: sel}},
 		{{name: "old-1", labels: sel}, {name: "new-1", labels: sel, restarts: 1, lastExit: intp(137), lastReason: "OOMKilled"}},
 	}}
-	kube := &fakeInjectClient{fakePods: pods, deployment: cacheDeployment(AppImage, "64Mi", "")}
+	kube := &fakeInjectClient{fakePods: pods, deployment: cacheDeployment(SvcImage(), "64Mi", "")}
 	spec, err := Parse("config.unbounded-cache", map[string]string{"env": "CACHE_MAX_ENTRIES"})
 	if err != nil {
 		t.Fatal(err)
@@ -487,8 +510,8 @@ func TestInject_UnboundedCacheRefusals(t *testing.T) {
 		deployment string
 		wantErr    string
 	}{
-		{name: "no memory limit", deployment: cacheDeployment(AppImage, "", "1024"), wantErr: "sets no memory limit"},
-		{name: "already unbounded", deployment: cacheDeployment(AppImage, "64Mi", "0"), wantErr: "already sets CACHE_MAX_ENTRIES=0"},
+		{name: "no memory limit", deployment: cacheDeployment(SvcImage(), "", "1024"), wantErr: "sets no memory limit"},
+		{name: "already unbounded", deployment: cacheDeployment(SvcImage(), "64Mi", "0"), wantErr: "already sets CACHE_MAX_ENTRIES=0"},
 		{name: "not the application", deployment: cacheDeployment("registry.k8s.io/nginx-slim:0.27", "64Mi", ""), wantErr: "does not run the application image"},
 	}
 	for _, tc := range tests {

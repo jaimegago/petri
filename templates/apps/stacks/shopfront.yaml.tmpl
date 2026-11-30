@@ -1,0 +1,313 @@
+{{- /*
+The shopfront release's own deploy/kubernetes, as petri renders it into a
+lab: the same objects, fields and order, with the names the scenario gives
+it, the images under the lab registry's names, and the settings the catalog
+row and the scenario declare. pkg/appstack's tests hold every difference from
+the release's manifests to an explicit list of operator edits.
+*/ -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{q .DBSecret}}
+  namespace: {{q .Namespace}}
+  labels:
+    app.kubernetes.io/part-of: {{q .PartOf}}
+type: Opaque
+stringData:
+  DB_USER: {{q .DBUser}}
+  DB_PASSWORD: {{q .DBPassword}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: {{q .Namespace}}
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: {{q .PartOf}}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+        app.kubernetes.io/part-of: {{q .PartOf}}
+    spec:
+      securityContext:
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+      containers:
+        - name: postgres
+          image: {{q .PostgresImage}}
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: {{q .DBName}}
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef: {name: {{q .DBSecret}}, key: DB_USER}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{q .DBSecret}}, key: DB_PASSWORD}
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", {{q .DBUser}}, "-d", {{q .DBName}}, "-h", "127.0.0.1"]
+            periodSeconds: 2
+            failureThreshold: 30
+          resources:
+            requests: {cpu: 250m, memory: 256Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: {{q .Namespace}}
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: {{q .PartOf}}
+spec:
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{q .ConfigMap}}
+  namespace: {{q .Namespace}}
+  labels:
+    app.kubernetes.io/part-of: {{q .PartOf}}
+data:
+  DB_HOST: postgres
+  DB_NAME: {{q .DBName}}
+  DB_POOL_MAX: "10"
+  DB_ACQUIRE_TIMEOUT: 3s
+  CACHE_MAX_ENTRIES: "1024"
+  CATALOG_PRODUCTS: "20000"
+  LOG_LEVEL: info
+  SERVICE_NAME: {{q .Backend}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{q .Backend}}
+  namespace: {{q .Namespace}}
+  labels:
+{{- range .BackendLabels}}
+    {{q .Key}}: {{q .Value}}
+{{- end}}
+{{- if .BackendAnnotations}}
+  annotations:
+{{- range .BackendAnnotations}}
+    {{q .Key}}: {{q .Value}}
+{{- end}}
+{{- end}}
+spec:
+  replicas: {{.Replicas}}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{q .Backend}}
+  template:
+    metadata:
+      labels:
+{{- range .BackendLabels}}
+        {{q .Key}}: {{q .Value}}
+{{- end}}
+    spec:
+      initContainers:
+        - name: db-migrate
+          image: {{q .APIImage}}
+          args: ["migrate"]
+          envFrom:
+            - configMapRef: {name: {{q .ConfigMap}}}
+            - secretRef: {name: {{q .DBSecret}}}
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 128Mi}
+        - name: catalog-import
+          image: {{q .APIImage}}
+          args: ["import-catalog"]
+          envFrom:
+            - configMapRef: {name: {{q .ConfigMap}}}
+            - secretRef: {name: {{q .DBSecret}}}
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: "1", memory: 512Mi}
+      containers:
+        - name: {{q .Backend}}
+          image: {{q .APIImage}}
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef: {name: {{q .ConfigMap}}}
+            - secretRef: {name: {{q .DBSecret}}}
+{{- if .Env}}
+          env:
+{{- range .Env}}
+            - name: {{q .Name}}
+              value: {{q .Value}}
+{{- end}}
+{{- end}}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 256Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{q .Backend}}
+  namespace: {{q .Namespace}}
+  labels:
+    app.kubernetes.io/name: {{q .Backend}}
+    app.kubernetes.io/part-of: {{q .PartOf}}
+spec:
+  selector:
+    app.kubernetes.io/name: {{q .Backend}}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: {{q .Namespace}}
+  labels:
+    app.kubernetes.io/name: web
+    app.kubernetes.io/part-of: {{q .PartOf}}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: web
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: web
+        app.kubernetes.io/part-of: {{q .PartOf}}
+    spec:
+      containers:
+        - name: web
+          image: {{q .WebImage}}
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: API_URL
+              value: {{q .APIURL}}
+            - name: SERVICE_NAME
+              value: web
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 128Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: {{q .Namespace}}
+  labels:
+    app.kubernetes.io/name: web
+    app.kubernetes.io/part-of: {{q .PartOf}}
+spec:
+  selector:
+    app.kubernetes.io/name: web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{q .Ingress}}
+  namespace: {{q .Namespace}}
+  labels:
+    app.kubernetes.io/part-of: {{q .PartOf}}
+spec:
+  ingressClassName: nginx
+  rules:
+    - http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: {{q .Backend}}
+                port: {name: http}
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port: {name: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shopper
+  namespace: {{q .Namespace}}
+  labels:
+    app.kubernetes.io/name: shopper
+    app.kubernetes.io/part-of: {{q .PartOf}}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: shopper
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: shopper
+        app.kubernetes.io/part-of: {{q .PartOf}}
+    spec:
+      containers:
+        - name: shopper
+          image: {{q .ShopperImage}}
+          env:
+            - name: SHOPPER_TARGET
+              value: http://web
+            - name: SHOPPER_RATE
+              value: {{q .ShopperRate}}
+            - name: SHOPPER_CATALOG_SIZE
+              value: "20000"
+{{- range .ShopperMix}}
+            - name: {{q .Name}}
+              value: {{q .Value}}
+{{- end}}
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 128Mi}

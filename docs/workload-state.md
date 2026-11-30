@@ -100,7 +100,7 @@ combinations are refused rather than rendered as something else:
   state, since the application is always the container. The caller verifies the declared symptom afterwards with
   `fault.WaitForSymptom`; `Render` only materialises. See
   [ADR 0017](decisions/0017-causes-through-the-application.md).
-- `AppImage` — override for the application image; defaults to `fault.AppImage`.
+- `AppImage` — override for the application image; defaults to the image of the svc release the fault's catalog row names (`fault.SvcImage()`, pinned by digest). A class carried by an app release (`Definition.Stack`) is refused here: `pkg/appstack` renders its whole stack.
 - `ErrorRate` — 5xx percentage for `elevated_error_rate` (defaults to 50).
 - `UtilImage` — override for the shell image; defaults to
   `workloadstate.DefaultUtilImage`.

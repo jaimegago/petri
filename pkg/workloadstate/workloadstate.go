@@ -149,8 +149,8 @@ type Spec struct {
 	// references are rendered optional so the absence reaches the
 	// application, whose own validation is the failure the agent sees.
 	Fault *fault.Spec
-	// AppImage overrides the pinned application image when Fault is set.
-	// Empty falls back to fault.AppImage.
+	// AppImage overrides the application image when Fault is set. Empty
+	// falls back to the image of the release the fault's catalog row names.
 	AppImage string
 	// ErrorRate is the percentage [1,100] of requests that return 5xx for
 	// elevated_error_rate. Values < 1 default to 50.

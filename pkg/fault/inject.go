@@ -34,6 +34,9 @@ type Target struct {
 // the application genuinely fails on the misconfiguration — anything else
 // would turn the key's absence into a kubelet message or into nothing.
 func Inject(ctx context.Context, kube InjectClient, target Target, spec Spec, expect Expect, timeout time.Duration) error {
+	if def := spec.Definition(); def.Stack() {
+		return fmt.Errorf("fault %s is carried by %s %s, which petri materialises at provision time; it has no runtime trigger", spec.Class, def.App, def.Version)
+	}
 	raw, err := kube.GetResource(ctx, "deployment", target.Namespace, target.Name)
 	if err != nil {
 		return fmt.Errorf("reading target deployment: %w", err)

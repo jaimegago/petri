@@ -256,6 +256,9 @@ func renderCrashLoop(spec Spec, utilImage string) string {
 // or the application would start.
 func (s Spec) validateFault(state State) error {
 	def := s.Fault.Definition()
+	if def.Stack() {
+		return fmt.Errorf("workload %q: fault %s is carried by the %s app, which is rendered as its whole stack, not as one workload", s.Name, def.Class, def.App)
+	}
 	want, ok := faultStates[def.Symptom]
 	if !ok {
 		return fmt.Errorf("workload %q: fault %s produces %q, which no state renders", s.Name, def.Class, def.Symptom)
@@ -309,7 +312,11 @@ func (s Spec) validateFault(state State) error {
 func renderFaulted(spec Spec) string {
 	image := spec.AppImage
 	if image == "" {
-		image = fault.AppImage
+		if r, err := spec.Fault.Definition().Release(); err == nil {
+			if img, ok := r.Image(fault.ComponentSvc); ok {
+				image = img.Ref()
+			}
+		}
 	}
 
 	var sb strings.Builder

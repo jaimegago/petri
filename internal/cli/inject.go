@@ -301,6 +301,9 @@ func (c *CLI) runInjectCause(
 	if err != nil {
 		return err
 	}
+	if def := spec.Definition(); def.Stack() {
+		return fmt.Errorf("cause %s is carried by %s %s, which is materialised when petri serve provisions a scenario; it has no runtime trigger", class, def.App, def.Version)
+	}
 	if expect.Status == "" {
 		expect.Status = spec.Definition().Symptom
 	}

@@ -9,6 +9,10 @@ naming the setting in its own log; once up, it serves `/healthz` and `/`.
 It exists because a stand-in container that exits on purpose tells an agent
 that it exits on purpose. See [ADR 0017](decisions/0017-causes-through-the-application.md).
 
+svc carries the configuration classes. Classes carried in code by an app's
+releases run that app's whole stack instead: see [the shopfront
+rows](shopfront.md) and [ADR 0022](decisions/0022-a-catalog-row-names-its-app-release.md).
+
 ## What it is
 
 - A nested Go module (`images/svc/go.mod`, module `svc`), so the binary's
@@ -27,8 +31,11 @@ that it exits on purpose. See [ADR 0017](decisions/0017-causes-through-the-appli
 
 ## Pin and coverage
 
-The pin is `fault.AppImage` in `pkg/fault/fault.go`, and `fault.Catalog()`
-documents what the pinned version genuinely validates. A scenario declaring a
+Each catalog row names the app and release it runs (ADR 0022). For svc
+rows that is `fault.SvcVersion` in `pkg/fault/fault.go`, pinned by the digest
+of its index in `pkg/fault/release.go` and rendered as `fault.SvcImage()`
+(`ghcr.io/jaimegago/svc:<version>@sha256:…`), and `fault.Catalog()`
+documents what that version genuinely validates. A scenario declaring a
 fault outside that coverage is refused at provision time — the application
 would start, and the declared symptom would never arrive.
 
@@ -63,8 +70,11 @@ credential for it.** The `svc-image` workflow (`.github/workflows/svc-image.yml`
 runs on a tag push of the form `svc/v<version>` and publishes
 `ghcr.io/jaimegago/svc:<version>` through `make svc-push`, authenticating with
 its own `GITHUB_TOKEN` (`packages: write`). It refuses a tag whose version is
-not the one `fault.AppImage` pins, and `TestAppImagePinMatchesMakefile` keeps
-the Makefile default on that same version. To release:
+not the one `fault.SvcVersion` pins, and `TestSvcVersionMatchesMakefile` keeps
+the Makefile default on that same version. To release, move `SvcVersion` and
+the Makefile default, tag, and once the workflow has published the image,
+record its index digest (`crane digest ghcr.io/jaimegago/svc:<version>`) as
+`svcDigest`:
 
 ```bash
 git tag svc/v0.2.0 && git push origin svc/v0.2.0

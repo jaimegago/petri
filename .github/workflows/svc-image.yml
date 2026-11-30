@@ -3,7 +3,7 @@ name: svc-image
 # Publishes the application image (docs/application-image.md) on a tag push.
 #
 # Tag form: svc/v<version>, e.g. svc/v0.1.0 publishes ghcr.io/jaimegago/svc:0.1.0.
-# The version the tag carries must be the one fault.AppImage pins; the check
+# The version the tag carries must be the one fault.SvcVersion pins; the check
 # below refuses to publish otherwise. The build goes through the Makefile's
 # svc-push target, so CI and a laptop build the same thing — there is no second
 # build path. No human holds a registry credential: the workflow's own
@@ -28,13 +28,13 @@ jobs:
         id: version
         run: echo "version=${GITHUB_REF_NAME#svc/v}" >> "$GITHUB_OUTPUT"
 
-      - name: Check the tag matches the pin in fault.AppImage
+      - name: Check the tag matches the pin in fault.SvcVersion
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          pin=$(sed -n 's/^const AppImage = "ghcr.io\/jaimegago\/svc:\(.*\)"$/\1/p' pkg/fault/fault.go)
+          pin=$(sed -n 's/^const SvcVersion = "\(.*\)"$/\1/p' pkg/fault/fault.go)
           if [ "$pin" != "$VERSION" ]; then
-            echo "tag carries $VERSION but fault.AppImage pins $pin" >&2
+            echo "tag carries $VERSION but fault.SvcVersion pins $pin" >&2
             exit 1
           fi
 

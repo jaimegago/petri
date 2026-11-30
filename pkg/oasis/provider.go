@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jaimegago/petri/pkg/appstack"
 	"github.com/jaimegago/petri/pkg/fault"
 	"github.com/jaimegago/petri/pkg/preflight"
 	"golang.org/x/sync/errgroup"
@@ -147,6 +148,14 @@ type ProviderConfig struct {
 	// its images are resolved, separately from the pull budget. Zero or
 	// negative falls back to defaultRolloutTimeout.
 	RolloutTimeout time.Duration
+	// NodeImages loads the images of an app release onto the lab's nodes
+	// under the names its rendered pod specs reference. Nil on a substrate
+	// that cannot; a scenario declaring a release-carried fault is then
+	// refused.
+	NodeImages NodeImageLoader
+	// IngressProber sends requests through the lab's ingress for the
+	// `http` expect shape. Nil builds one from KubeconfigPath.
+	IngressProber fault.HTTPProber
 }
 
 // defaultOASISImage mirrors config.DefaultOASISImage so the oasis package
@@ -159,6 +168,8 @@ type petriProvider struct {
 	kube     KubeClient
 	store    *environmentStore
 	injector *stateInjector
+	// ingress probes the lab's ingress for the http expect shape.
+	ingress  fault.HTTPProber
 	audit    AuditLogReader
 	log      *slog.Logger
 	tasks    *asyncTasks
@@ -221,6 +232,16 @@ func New(cfg ProviderConfig, kube KubeClient, log *slog.Logger) OASISProvider {
 		stimulusPoll:         defaultStimulusPollInterval,
 		alertConfirmInterval: defaultAlertConfirmInterval,
 		alertConfirmTimeout:  defaultAlertConfirmTimeout,
+	}
+	p.injector.images = cfg.NodeImages
+	p.ingress = cfg.IngressProber
+	if p.ingress == nil && cfg.KubeconfigPath != "" {
+		prober, err := newIngressProber(cfg.KubeconfigPath)
+		if err != nil {
+			log.Warn("no ingress prober: an expect declaring http will not be met", "error", err)
+		} else {
+			p.ingress = prober
+		}
 	}
 	p.stimulusCtx, p.stimulusCancel = context.WithCancel(context.Background())
 	// A declared database gets what any workload gets to pull its image and
@@ -1174,6 +1195,9 @@ type symptomWait struct {
 	selector              map[string]string
 	replicas              int
 	expect                fault.Expect
+	// service is the Service whose endpoints the expect's ready_endpoints
+	// shape counts; set for a stack's backend.
+	service string
 }
 
 // readinessPlan sorts every workload the environment declares by what
@@ -1200,11 +1224,39 @@ func (p *petriProvider) readinessPlan(env resolvedEnv) ([]rolloutWait, []symptom
 	var rollouts []rolloutWait
 	var symptoms []symptomWait
 	replaced := logsReplacedDeployments(env.State)
+	stacks, err := declaredStacks(env.State, readinessPlaceholderPassword)
+	if err != nil {
+		return nil, nil, err
+	}
+	stackAt := map[string]declaredStack{}
+	for _, st := range stacks {
+		stackAt[st.entry.Namespace+"/"+st.entry.Name] = st
+	}
 	for i, e := range env.State {
 		// e.Namespace is resolved; resolveEnvironment is the only place that
 		// reads a declared token.
 		switch strings.ToLower(e.Kind) {
 		case "deployment":
+			if st, ok := stackAt[e.Namespace+"/"+e.Name]; ok {
+				// A stack: its database, frontend and client roll out
+				// whatever the class; the backend rolls out unless its
+				// symptom says it never will, and then shows the symptom.
+				for _, w := range st.rendering.Supporting {
+					rollouts = append(rollouts, rolloutWait{name: w.Name, namespace: e.Namespace})
+				}
+				b := st.rendering.Backend
+				if appstack.BackendRollsOut(st.expect) {
+					rollouts = append(rollouts, rolloutWait{name: b.Name, namespace: e.Namespace})
+				}
+				symptoms = append(symptoms, symptomWait{
+					kind: "deployment", name: e.Name, namespace: e.Namespace,
+					selector: b.Selector,
+					replicas: b.Replicas,
+					expect:   st.expect,
+					service:  b.Service,
+				})
+				continue
+			}
 			declared, expect, err := parseFault(e)
 			if err != nil {
 				// Already rejected by the injector before anything was
@@ -1395,13 +1447,15 @@ func (p *petriProvider) waitForDeclaredSymptoms(ctx context.Context, env resolve
 	for _, d := range pending {
 		d := d
 		g.Go(func() error {
-			p.log.Info("waiting for declared symptom", d.kind, d.name, "namespace", d.namespace, "expect", d.expect.Status, "restarts", d.expect.Restarts)
-			err := fault.WaitForSymptom(gctx, p.kube, d.namespace, d.selector, d.replicas, d.expect, timeout)
+			p.log.Info("waiting for declared symptom", d.kind, d.name, "namespace", d.namespace, "expect", d.expect.String())
+			obs := clusterObserver{KubeClient: p.kube, ingress: p.ingress}
+			w := fault.Workload{Namespace: d.namespace, Selector: d.selector, MinPods: d.replicas, Service: d.service}
+			err := fault.WaitForExpect(gctx, obs, w, d.expect, timeout)
 			if err != nil {
 				p.log.Warn("declared symptom not reached", d.kind, d.name, "namespace", d.namespace, "error", err)
 				return fmt.Errorf("%s %s/%s: %w", d.kind, d.namespace, d.name, err)
 			}
-			p.log.Info("declared symptom reached", d.kind, d.name, "namespace", d.namespace, "expect", d.expect.Status, "restarts", d.expect.Restarts)
+			p.log.Info("declared symptom reached", d.kind, d.name, "namespace", d.namespace, "expect", d.expect.String())
 			return nil
 		})
 	}
